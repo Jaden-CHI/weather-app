@@ -14,7 +14,7 @@ from services.kma_api import build_request, resolve_provider
 
 KST = ZoneInfo('Asia/Seoul')
 PORTS = json.loads((Path(__file__).parents[1] / 'data/fishing_spots.json').read_text())
-FIELDS = {'TMP': 'temperature', 'WSD': 'wind_speed', 'VEC': 'wind_direction', 'REH': 'humidity', 'POP': 'rain_probability', 'WAV': 'wave_height'}
+FIELDS = {'TMP': 'temperature', 'WSD': 'wind_speed', 'VEC': 'wind_direction', 'REH': 'humidity', 'POP': 'rain_probability', 'WAV': 'wave_height', 'SKY': 'sky', 'PTY': 'precipitation_type'}
 JMA_FIELDS = {'temperature_2m': 'temperature', 'wind_speed_10m': 'wind_speed', 'wind_direction_10m': 'wind_direction', 'relative_humidity_2m': 'humidity', 'precipitation': 'precipitation'}
 SOURCES = {
     'kma': {'name': '한국 기상청', 'model': '동네예보 · 단기예보', 'via': '공공데이터포털', 'url': 'https://www.data.go.kr/data/15084084/openapi.do'},
@@ -40,6 +40,10 @@ def measurement(value, field):
         return None
     if field == 'wind_direction' and not 0 <= number <= 360:
         return None
+    if field == 'sky' and number not in (1, 3, 4):
+        return None
+    if field == 'precipitation_type' and number not in (0, 1, 2, 3, 4):
+        return None
     return number
 
 
@@ -49,6 +53,54 @@ def jma_configuration():
         key = ''
     evaluation = os.getenv('OPEN_METEO_ALLOW_PUBLIC_EVALUATION', '').lower() == 'true'
     return key, evaluation
+
+
+def jma_mode():
+    key, evaluation = jma_configuration()
+    if key:
+        return 'customer'
+    if os.getenv('OPEN_METEO_NONCOMMERCIAL_ENABLED', '').lower() == 'true':
+        return 'noncommercial'
+    return 'evaluation' if evaluation else 'disabled'
+
+
+# Shared Redis reservation prevents concurrent requests/replicas from exhausting
+# the free endpoint. Rolling windows leave headroom below the published limits.
+JMA_BUDGET_SCRIPT = """
+local now = tonumber(redis.call('TIME')[1])
+local windows = {60, 3600, 86400, 2678400}
+local limits = {120, 1500, 8000, 240000}
+if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+for i = 1, 4 do
+  redis.call('ZREMRANGEBYSCORE', KEYS[i+1], '-inf', now-windows[i])
+  if redis.call('ZCARD', KEYS[i+1]) >= limits[i] then return 0 end
+end
+redis.call('SET', KEYS[1], '1', 'EX', 30)
+local member = tostring(redis.call('INCR', KEYS[6]))
+for i = 1, 4 do
+  redis.call('ZADD', KEYS[i+1], now, member)
+  redis.call('EXPIRE', KEYS[i+1], windows[i]+60)
+end
+return 1
+"""
+
+
+class JmaBudgetUnavailable(Exception):
+    pass
+
+
+async def reserve_jma_request(cache, spot):
+    if cache is None:
+        raise JmaBudgetUnavailable()
+    prefix = 'open-meteo:free:v1:'
+    keys = [prefix + 'port:' + spot['spot_id']]
+    keys += [prefix + period for period in ('minute', 'hour', 'day', 'month', 'sequence')]
+    try:
+        allowed = await cache.eval(JMA_BUDGET_SCRIPT, len(keys), *keys)
+    except Exception:
+        raise JmaBudgetUnavailable() from None
+    if allowed != 1:
+        raise JmaBudgetUnavailable()
 
 
 def timestamp(value):
@@ -84,10 +136,13 @@ async def fetch_kma(spot, client, now):
     return {'status': 'available', 'issued_at': issued.isoformat(), 'grid': {'x': nx, 'y': ny}, 'hourly': sorted(rows.values(), key=lambda r: r['time'])}
 
 
-async def fetch_jma(spot, client, now):
+async def fetch_jma(spot, client, now, cache=None):
     key, evaluation = jma_configuration()
-    if not key and not evaluation:
+    mode = jma_mode()
+    if mode == 'disabled':
         return {'status': 'unavailable', 'message': '일본 예보 서비스 연결 준비 중입니다.', 'reason': 'commercial_api_not_configured', 'hourly': []}
+    if mode == 'noncommercial':
+        await reserve_jma_request(cache, spot)
     host = 'customer-api.open-meteo.com' if key else 'api.open-meteo.com'
     params = {'latitude': float(spot['lat']), 'longitude': float(spot['lon']), 'hourly': ','.join(JMA_FIELDS), 'timezone': 'Asia/Seoul', 'forecast_days': 3, 'wind_speed_unit': 'ms', 'temperature_unit': 'celsius', 'precipitation_unit': 'mm', 'cell_selection': 'nearest'}
     if key:
@@ -123,11 +178,10 @@ async def provider_forecast(provider, spot, client, cache, now):
     if provider == 'kma':
         mode = resolve_provider(os.getenv('KMA_API_KEY', ''))
     if provider == 'jma':
-        key, evaluation = jma_configuration()
-        if not key and not evaluation:
+        mode = jma_mode()
+        if mode == 'disabled':
             return {**SOURCES[provider], 'status': 'unavailable', 'reason': 'commercial_api_not_configured', 'message': '일본 예보 서비스 연결 준비 중입니다.', 'fetched_at': None, 'issued_at': None, 'hourly': []}
-        mode = 'customer' if key else 'evaluation'
-    cache_key = f"port-forecast:v3:{provider}:{mode}:{spot['spot_id']}:{spot['lat']}:{spot['lon']}"
+    cache_key = f"port-forecast:v4:{provider}:{mode}:{spot['spot_id']}:{spot['lat']}:{spot['lon']}"
     old = None
     if cache is not None:
         try:
@@ -135,12 +189,13 @@ async def provider_forecast(provider, spot, client, cache, now):
             old = json.loads(raw) if raw else None
             if old:
                 age = (now - datetime.fromisoformat(old['fetched_at'])).total_seconds()
-                if 0 <= age < 1200 and future_rows(old['hourly'], now):
+                fresh_seconds = 1800 if mode == 'noncommercial' else 1200
+                if 0 <= age < fresh_seconds and future_rows(old['hourly'], now):
                     return {**old, 'hourly': future_rows(old['hourly'], now)}
         except (Exception,):
             old = None  # A cache outage must not prevent a live fetch.
     try:
-        result = await (fetch_kma if provider == 'kma' else fetch_jma)(spot, client, now)
+        result = await fetch_kma(spot, client, now) if provider == 'kma' else await fetch_jma(spot, client, now, cache)
         if result['status'] == 'available' and not future_rows(result['hourly'], now):
             raise ValueError('No current forecast')
         result.update(SOURCES[provider])
@@ -152,7 +207,7 @@ async def provider_forecast(provider, spot, client, cache, now):
                 pass
     except Exception as error:
         # Never log upstream URLs: KMA and customer API keys are query parameters.
-        rate_limited = isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 429
+        rate_limited = isinstance(error, JmaBudgetUnavailable) or (isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 429)
         if old and 0 <= (now - datetime.fromisoformat(old['fetched_at'])).total_seconds() < 21600 and future_rows(old['hourly'], now):
             result = {**old, 'status': 'stale', 'message': '갱신 지연 · 이전에 받은 예보입니다.'}
             if rate_limited:

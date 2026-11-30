@@ -15,7 +15,7 @@ SPOT = pf.PORTS[3]
 def kma_body():
     items = []
     for hour, wind in [('0900', '2.5'), ('1000', '0')]:
-        for cat, val in [('TMP', '11'), ('WSD', wind), ('VEC', '90'), ('REH', '70'), ('POP', '30')]:
+        for cat, val in [('TMP', '11'), ('WSD', wind), ('VEC', '90'), ('REH', '70'), ('POP', '30'), ('SKY', '4'), ('PTY', '1')]:
             items.append({'fcstDate': '20261124', 'fcstTime': hour, 'category': cat, 'fcstValue': val})
     return {'response': {'header': {'resultCode': '00'}, 'body': {'items': {'item': items}}}}
 
@@ -33,6 +33,16 @@ class Cache:
     async def aclose(self): pass
 
 class PortForecastTests(unittest.IsolatedAsyncioTestCase):
+    async def test_weather_theme_fields_are_actual_kma_codes(self):
+        async with self.client() as client:
+            data = await pf.fetch_kma(SPOT, client, NOW)
+        self.assertEqual(data['hourly'][0]['sky'], 4)
+        self.assertEqual(data['hourly'][0]['precipitation_type'], 1)
+        for value in (-1, 2, 5, 1.5, 'invalid'):
+            self.assertIsNone(pf.measurement(value, 'sky'))
+        for value in (-1, 5, 1.5, 'invalid'):
+            self.assertIsNone(pf.measurement(value, 'precipitation_type'))
+        self.assertEqual(pf.measurement(0, 'precipitation_type'), 0)
     def setUp(self):
         self.env = patch.dict('os.environ', {'KMA_API_KEY': 'test-only', 'KMA_API_PROVIDER': 'datagokr', 'OPEN_METEO_API_KEY': '', 'OPEN_METEO_ALLOW_PUBLIC_EVALUATION': 'true'})
         self.env.start(); self.addCleanup(self.env.stop)
@@ -175,6 +185,53 @@ class PortForecastTests(unittest.IsolatedAsyncioTestCase):
                 await pf.provider_forecast('jma', SPOT, client, cache, NOW)
         self.assertEqual(len(self.requests), 2)
         self.assertEqual(self.requests[-1].url.host, 'customer-api.open-meteo.com')
+
+    async def test_noncommercial_mode_uses_shared_budget_and_30_minute_cache(self):
+        class BudgetCache(Cache):
+            reservations = 0
+            async def eval(self, script, count, *keys):
+                self.reservations += 1
+                self.asserted_keys = keys
+                return 1
+        cache = BudgetCache()
+        with patch.dict('os.environ', {'OPEN_METEO_NONCOMMERCIAL_ENABLED': 'true', 'OPEN_METEO_ALLOW_PUBLIC_EVALUATION': 'false'}):
+            async with self.client() as client:
+                first = await pf.provider_forecast('jma', SPOT, client, cache, NOW)
+                second = await pf.provider_forecast('jma', SPOT, client, cache, NOW + timedelta(minutes=25))
+        self.assertEqual(first['status'], 'available')
+        self.assertEqual(second['fetched_at'], first['fetched_at'])
+        self.assertEqual(cache.reservations, 1)
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.requests[0].url.host, 'api.open-meteo.com')
+        self.assertNotIn('apikey', self.requests[0].url.params)
+        self.assertEqual(len(cache.asserted_keys), 6)
+
+    async def test_noncommercial_budget_failure_never_calls_upstream(self):
+        class Exhausted(Cache):
+            async def eval(self, *args): return 0
+        class Broken(Cache):
+            async def eval(self, *args): raise ConnectionError()
+        with patch.dict('os.environ', {'OPEN_METEO_NONCOMMERCIAL_ENABLED': 'true'}):
+            for cache in (None, Exhausted(), Broken()):
+                async with self.client() as client:
+                    result = await pf.provider_forecast('jma', SPOT, client, cache, NOW)
+                self.assertEqual(result['status'], 'unavailable')
+                self.assertEqual(result['reason'], 'rate_limited')
+        self.assertEqual(self.requests, [])
+
+    async def test_noncommercial_budget_failure_preserves_stale_data(self):
+        class BudgetCache(Cache):
+            allowed = 1
+            async def eval(self, *args): return self.allowed
+        cache = BudgetCache()
+        with patch.dict('os.environ', {'OPEN_METEO_NONCOMMERCIAL_ENABLED': 'true'}):
+            async with self.client() as client:
+                first = await pf.provider_forecast('jma', SPOT, client, cache, NOW)
+                cache.allowed = 0
+                stale = await pf.provider_forecast('jma', SPOT, client, cache, NOW + timedelta(minutes=35))
+        self.assertEqual(stale['status'], 'stale')
+        self.assertEqual(stale['fetched_at'], first['fetched_at'])
+        self.assertEqual(len(self.requests), 1)
 
     async def test_invalid_values_become_missing_without_discarding_valid_zero(self):
         body = copy.deepcopy(jma_body())
