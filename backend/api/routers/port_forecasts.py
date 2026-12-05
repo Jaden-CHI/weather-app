@@ -10,8 +10,10 @@ router = APIRouter(prefix='/api/v1/marine', tags=['marine'])
 
 @router.get('/forecast-spots')
 async def ports(q: str = Query('', max_length=80)):
-    keyword = q.strip().replace(' ', '').lower()
-    matches = [s for s in PORTS if keyword in (s['name'] + s['name_short'] + s['region']).replace(' ', '').lower()]
+    terms = q.strip().lower().split()
+    matches = [s for s in PORTS if all(term in (
+        s['name'] + s['name_short'] + s['region'] + s.get('address', '')
+        + ''.join(s.get('aliases', []))).replace(' ', '').lower() for term in terms)]
     return {'results': [{k: s[k] for k in ('spot_id', 'name', 'region', 'lat', 'lon')} for s in matches]}
 
 @router.get('/spots/{spot_id}/forecast-comparison')

@@ -17,6 +17,8 @@ EXPECTED = {
     "FS_008": ("DT_0022", "성산포"), "FS_009": ("DT_0023", "모슬포"),
     "FS_010": ("DT_0013", "울릉도"), "FS_011": ("DT_0012", "속초"),
     "FS_013": ("SO_1267", "구룡포항"), "FS_014": ("DT_0007", "목포"),
+    "FS_101": ("DT_0014", "통영"), "FS_102": ("DT_0067", "안흥"),
+    "FS_103": ("DT_0014", "통영"), "FS_104": ("DT_0025", "보령"),
 }
 
 
@@ -29,7 +31,7 @@ def stub_port_forecast(monkeypatch):
 
 
 def test_seed_uses_audited_station_names_and_codes():
-    assert len(SPOTS) == 15
+    assert len(SPOTS) == 19
     for spot in SPOTS:
         assert (spot["khoa_obs_code"], spot["khoa_obs_name"]) == EXPECTED.get(
             spot["spot_id"], (None, None))
@@ -91,7 +93,12 @@ def test_existing_database_receives_only_station_code_updates():
     asyncio.run(seed_data(session))
     calls = [call for call in session.execute.await_args_list
              if "UPDATE fishing_spots" in str(call.args[0])]
-    assert len(calls) == 15
+    assert len(calls) == len(SPOTS)
+    inserts = [call for call in session.execute.await_args_list
+               if 'INSERT INTO fishing_spots' in str(call.args[0])]
+    assert len(inserts) == len(SPOTS)
+    assert {c.args[1]['spot_id'] for c in inserts} == {s['spot_id'] for s in SPOTS}
+    assert all('ON CONFLICT (spot_id) DO NOTHING' in str(c.args[0]) for c in inserts)
     assert {c.args[1]["id"]: c.args[1]["code"] for c in calls} == {
         s["spot_id"]: s["khoa_obs_code"] for s in SPOTS}
     for call in calls:

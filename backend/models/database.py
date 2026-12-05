@@ -173,22 +173,22 @@ async def seed_data(session: AsyncSession) -> None:
     # 낚시 출항지
     with open(f"{base}/fishing_spots.json", encoding="utf-8") as f:
         spots = json.load(f)
-    count = (await session.execute(text("SELECT COUNT(*) FROM fishing_spots"))).scalar()
-    if count == 0:
-        for s in spots:
-            s["grid_x"], s["grid_y"] = _wgs84_to_grid(s["lat"], s["lon"])
-            await session.execute(
-                text("""
-                    INSERT INTO fishing_spots
-                    (spot_id, name, name_short, region, sea_type, address, lat, lon, grid_x, grid_y, khoa_obs_code, buoy_id, main_fish)
-                    VALUES (:spot_id,:name,:name_short,:region,:sea_type,:address,:lat,:lon,:grid_x,:grid_y,:khoa_obs_code,:buoy_id,:main_fish)
-                    ON CONFLICT (spot_id) DO NOTHING
-                """),
-                {**{k: s.get(k) for k in ["spot_id","name","name_short","region","sea_type","address","lat","lon","grid_x","grid_y","khoa_obs_code","buoy_id"]},
-                 "main_fish": s.get("main_fish", [])},
-            )
-        await session.commit()
-        print(f"[DB] 낚시 출항지 {len(spots)}개 시드 완료")
+    # Insert newly audited ports even when the database already contains ports.
+    # Existing identities and coordinates remain untouched.
+    for s in spots:
+        s["grid_x"], s["grid_y"] = _wgs84_to_grid(s["lat"], s["lon"])
+        await session.execute(
+            text("""
+                INSERT INTO fishing_spots
+                (spot_id, name, name_short, region, sea_type, address, lat, lon, grid_x, grid_y, khoa_obs_code, buoy_id, main_fish)
+                VALUES (:spot_id,:name,:name_short,:region,:sea_type,:address,:lat,:lon,:grid_x,:grid_y,:khoa_obs_code,:buoy_id,:main_fish)
+                ON CONFLICT (spot_id) DO NOTHING
+            """),
+            {**{k: s.get(k) for k in ["spot_id","name","name_short","region","sea_type","address","lat","lon","grid_x","grid_y","khoa_obs_code","buoy_id"]},
+             "main_fish": s.get("main_fish", [])},
+        )
+    await session.commit()
+    print(f"[DB] 낚시 출항지 {len(spots)}개 시드 확인 완료")
 
     # Synchronize only the audited tide codes, preserving all other stored fields.
     for spot in spots:

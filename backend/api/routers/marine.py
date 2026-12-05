@@ -10,6 +10,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from models.database import get_db, get_fishing_spot, search_fishing_spots
 from services.ai_advisor import get_marine_recommendation
 from services.khoa_api import cached_tide_view
+from services.port_forecasts import PORTS
+from services.port_weather import port_weather
 
 router = APIRouter(prefix="/api/v1/marine", tags=["marine"])
 
@@ -39,6 +41,10 @@ async def get_spot_info(spot_id: str, db: AsyncSession = Depends(get_db)):
 
 @router.get("/spots/{spot_id}/weather")
 async def get_spot_weather(spot_id: str, db: AsyncSession = Depends(get_db)):
+    catalog_spot = next((s for s in PORTS if s['spot_id'] == spot_id), None)
+    if catalog_spot and catalog_spot.get('on_demand_weather'):
+        from api.routers.port_forecasts import _load
+        return await _load(spot_id, port_weather)
     spot = await get_fishing_spot(db, spot_id)
     if not spot:
         raise HTTPException(404, "출항지를 찾을 수 없습니다")
