@@ -214,7 +214,7 @@ class PortForecastTests(unittest.IsolatedAsyncioTestCase):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as c:
                 catalog = await c.get('/api/v1/marine/forecast-spots?q=부산')
                 self.assertEqual(catalog.json()['results'][0]['spot_id'], SPOT['spot_id'])
-                self.assertEqual(len((await c.get('/api/v1/marine/forecast-spots')).json()['results']), 15)
+                self.assertEqual(len((await c.get('/api/v1/marine/forecast-spots')).json()['results']), len(pf.PORTS))
                 self.assertEqual((await c.get('/api/v1/marine/spots/missing/forecast-comparison')).status_code, 404)
                 response = await c.get(f"/api/v1/marine/spots/{SPOT['spot_id']}/forecast-comparison")
                 self.assertEqual(response.status_code, 200)
